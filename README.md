@@ -1,0 +1,22 @@
+# Luanti D240z Mod
+
+[![ContentDB](https://content.luanti.org/packages/wsor4035/d240z/shields/downloads/)](https://content.luanti.org/packages/wsor4035/d240z/)
+![Luacheck](https://github.com/TerraQuest-Studios/d240z/workflows/luacheck/badge.svg)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://spdx.org/licenses/MIT)
+[![License: CC-BY 4.0](https://img.shields.io/badge/License-CC%20BY%204.0-blue.svg)](https://spdx.org/licenses/CC-BY-4.0)
+
+adds a drivable d240z 
+
+## About
+
+Mod made for fun with open source model found by Lemente (probably? - many years ago).
+
+## Links
+
+* [Github](https://github.com/TerraQuest-Studios/d240z )
+* [Contentdb](https://content.luanti.org/packages/wsor4035/d240z/)
+* [forums](not avaible yet)
+
+## Setup
+
+download mod, make sure its named d240z
