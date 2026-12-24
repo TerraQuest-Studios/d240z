@@ -612,10 +612,15 @@ function car:enter(player)
         eye_third, eye_front)
     player:set_look_horizontal(self.object:get_yaw())
 
-    core.chat_send_player(name, index == DRIVER
-        and S("Forward/back: drive, left/right: steer, aux1 (E): engine on/off, "
-            .. "jump: handbrake (drifts while steering), sneak: get out")
-        or S("You are the passenger. Sneak: get out"))
+    -- Only explain the controls the first time a player gets in any of these cars
+    local meta = player:get_meta()
+    if meta:get_int("d240z:help_shown") == 0 then
+        meta:set_int("d240z:help_shown", 1)
+        core.chat_send_player(name, index == DRIVER
+            and S("Forward/back: drive, left/right: steer, aux1 (E): engine on/off, "
+                .. "jump: handbrake (drifts while steering), sneak: get out")
+            or S("You are the passenger. Sneak: get out"))
+    end
 end
 
 -- Undoes everything enter() changed
