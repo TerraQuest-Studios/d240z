@@ -29,6 +29,18 @@ local DRIFT_HANDBRAKE_DECEL = 4
 local DRIFT_END_SLIP = math.rad(6)
 local SMOKE_MIN_SLIP = math.rad(10)
 
+-- Running things over. Speeds are how fast the car closes in on its target.
+local HIT_MIN_SPEED = 4 -- slower than this the car does no harm
+local HIT_DAMAGE = 1 -- per node/s above HIT_MIN_SPEED
+local HIT_KNOCKBACK = 0.5 -- fraction of the closing speed passed on to the target
+local HIT_LIFT = 3 -- nodes/s, upwards
+local HIT_SLOWDOWN = 0.1 -- fraction of its speed the car loses per target
+local HIT_COOLDOWN = 1 -- s, until the same target can be hit again
+local HIT_HALF_WIDTH = 0.75
+local HIT_HALF_LENGTH = 1.85
+local HIT_HEIGHT = 1.1
+local HIT_MAX_TARGET_RADIUS = 2 -- how far from its center a target can be hit
+
 -- Looks
 local WHEEL_CIRCUMFERENCE = 2 * math.pi * 0.3
 -- Fastest the wheels are shown turning, in turns/s. The spokes repeat every
@@ -549,6 +561,7 @@ end
 function car:on_activate()
     self.seats = {} -- seat index -> occupant data
     self.seat_objects = {} -- seat index -> ObjectRef
+    self.hit_cooldowns = {} -- ObjectRef -> time in s until it can be hit again
     self.steer = 0 -- -1: full right, 1: full left
     self.rpm = IDLE_RPM
     self.gear = 1
@@ -635,6 +648,8 @@ function car:on_leave_seat(child)
     end
     local occupant = self.seats[index]
     self.seats[index] = nil
+    -- Do not run over someone who is just getting out
+    self.hit_cooldowns[child] = HIT_COOLDOWN
 
     child:set_properties({visual_size = occupant.visual_size})
     child:set_eye_offset(unpack(occupant.eye_offset))
@@ -775,6 +790,79 @@ function car:drift(speed, slip, controls, dtime)
     return speed, new_slip, turn_rate
 end
 
+-- Whether the car can run over an object. Its properties are checked separately,
+-- because getting them is slow.
+local function is_target(object)
+    if object:get_attach() then
+        return false -- includes everyone in the car
+    end
+    if object:is_player() then
+        return object:get_hp() > 0 and core.settings:get_bool("enable_pvp", true)
+    end
+    -- Leaves out dropped items, boats, carts and other cars. Not all immortal
+    -- objects though, some mobs are that and handle damage themselves.
+    return (object:get_armor_groups().fleshy or 0) > 0
+end
+
+-- Hurts and pushes away whatever the car drives into. The engine does not report
+-- these collisions, see collide_with_objects.
+function car:hit_objects(dtime)
+    for object, time in pairs(self.hit_cooldowns) do
+        self.hit_cooldowns[object] = time > dtime and time - dtime or nil
+    end
+
+    local velocity = self.object:get_velocity()
+    local travel = vector.new(velocity.x, 0, velocity.z)
+    if vector.length(travel) < HIT_MIN_SPEED then
+        return
+    end
+    local travel_dir = vector.normalize(travel)
+    local pos = self.object:get_pos()
+    local forward = core.yaw_to_dir(self.object:get_yaw())
+    local occupant = self.seats[DRIVER]
+    local driver = occupant and core.get_player_by_name(occupant.name)
+
+    local objects = core.get_objects_inside_radius(pos,
+        HIT_HALF_LENGTH + HIT_MAX_TARGET_RADIUS)
+    for _, object in ipairs(objects) do
+        -- Hitting one object can remove others
+        local object_pos = not self.hit_cooldowns[object] and object:get_pos()
+        local offset = object_pos and vector.subtract(object_pos, pos)
+        -- How far the object is outside of the car, to the front or back and to
+        -- the sides
+        local along = offset and math.abs(offset.x * forward.x + offset.z * forward.z)
+            - HIT_HALF_LENGTH
+        local across = offset and math.abs(offset.x * forward.z - offset.z * forward.x)
+            - HIT_HALF_WIDTH
+        -- Most objects are ruled out here, before getting their properties
+        if offset and math.max(along, across) < HIT_MAX_TARGET_RADIUS
+                and is_target(object) then
+            local closing_speed = vector.dot(
+                vector.subtract(travel, object:get_velocity()), travel_dir)
+            local props = closing_speed >= HIT_MIN_SPEED and object:get_properties()
+            local box = props and props.collisionbox
+            if props and (props.physical or object:is_player())
+                    and math.max(along, across) < (box[4] - box[1]) / 2
+                    and offset.y + box[2] < HIT_HEIGHT and offset.y + box[5] > 0 then
+                self.hit_cooldowns[object] = HIT_COOLDOWN
+                local damage = math.ceil((closing_speed - HIT_MIN_SPEED) * HIT_DAMAGE)
+                object:punch(driver or self.object, 1, {
+                    full_punch_interval = 1,
+                    damage_groups = {fleshy = damage},
+                }, travel_dir)
+                if object:is_valid() then
+                    local push = vector.multiply(travel_dir, closing_speed * HIT_KNOCKBACK)
+                    push.y = HIT_LIFT
+                    object:add_velocity(push)
+                end
+                velocity.x = velocity.x * (1 - HIT_SLOWDOWN)
+                velocity.z = velocity.z * (1 - HIT_SLOWDOWN)
+                self.object:set_velocity(velocity)
+            end
+        end
+    end
+end
+
 function car:on_step(dtime, moveresult)
     local controls = {}
     for index in ipairs(SEATS) do
@@ -844,6 +932,7 @@ function car:on_step(dtime, moveresult)
         speed = speed * math.cos(slip) -- the wheels only roll forward
     end
 
+    self:hit_objects(dtime)
     self:set_smoke(sliding)
     self:set_screech(sliding)
     self:update_engine_sound(dtime, controls)
