@@ -11,6 +11,10 @@ adds a drivable d240z
 
 Mod made for fun with open source model found by Lemente (probably? - many years ago).
 
+## Paint
+
+Punch the empty car with a dye to paint it.
+
 ## License plate
 
 Right click the plate to change it, max 7 characters, or leave it empty to reset.

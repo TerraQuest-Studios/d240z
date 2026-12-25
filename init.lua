@@ -1,5 +1,6 @@
 local S = core.get_translator("d240z")
 local plate = dofile(core.get_modpath("d240z") .. "/plate.lua")
+local paint = dofile(core.get_modpath("d240z") .. "/paint.lua")
 
 -- Handling. Speeds are in nodes/s, accelerations in nodes/s^2.
 local MAX_SPEED = 20
@@ -109,6 +110,10 @@ local PLATE_POS = vector.new(0, 0.585, -1.8)
 local PLATE_HALF_WIDTH = 0.29
 local PLATE_HALF_HEIGHT = 0.1
 
+-- Punches that follow each other faster than this do not pick up a car that was
+-- just painted, so holding the button does not when the last dye is used up
+local PAINT_PICKUP_DELAY = 1 -- s
+
 local has_player_api = core.get_modpath("player_api") ~= nil
 
 -- Moves value towards target by at most step
@@ -160,7 +165,10 @@ local car = {
     },
 }
 
-local PLATE_TEXTURE = 4 -- index in the textures of the body
+-- Indexes in the textures of the body
+local PAINT_TEXTURE = 1
+local PLATE_TEXTURE = 4
+
 local PLATE_FORM = "d240z:plate"
 local PLATE_FORM_DISTANCE = 10 -- how far from the car its plate can be changed
 local plate_forms = {} -- player name -> the car whose plate they are changing
@@ -262,14 +270,16 @@ function car:get_body()
         self.body = object
         self.shown_roll = 0
         self.shown_steer = 0
-        self:show_plate()
+        self:show_textures()
     end
     return object
 end
 
-function car:show_plate()
+-- Puts the paint and the plate on the body
+function car:show_textures()
     if self.body and self.body:get_pos() then
         local textures = table.copy(body.initial_properties.textures)
+        textures[PAINT_TEXTURE] = paint.get_texture(self.paint)
         textures[PLATE_TEXTURE] = plate.get_texture(self.plate)
         self.body:set_properties({textures = textures})
     end
@@ -278,7 +288,13 @@ end
 -- text: a result of plate.normalize, or nil for the original plate
 function car:set_plate(text)
     self.plate = text
-    self:show_plate()
+    self:show_textures()
+end
+
+-- name: a result of paint.normalize, or nil for the original paint
+function car:set_paint(name)
+    self.paint = name
+    self:show_textures()
 end
 
 -- Like picking up the car, this is only possible while nobody is in it
@@ -316,16 +332,26 @@ function car:show_plate_form(name, text, problem)
 end
 
 function car:get_staticdata()
-    return core.serialize({plate = self.plate})
+    return core.serialize({plate = self.plate, paint = self.paint})
 end
 
--- The car as an item, which keeps the plate
+-- The car as an item, which keeps the paint and the plate
 function car:get_item()
     local stack = ItemStack("d240z:car")
+    local meta = stack:get_meta()
+    local description = S("240Z")
+    if self.paint then
+        meta:set_string("paint", self.paint)
+        meta:set_string("inventory_image", paint.get_item_texture(self.paint))
+        description = description .. "\n"
+            .. S("Color: @1", paint.get_description(self.paint))
+    end
     if self.plate then
-        local meta = stack:get_meta()
         meta:set_string("plate", self.plate)
-        meta:set_string("description", S("240Z") .. "\n" .. S("Plate: @1", self.plate))
+        description = description .. "\n" .. S("Plate: @1", self.plate)
+    end
+    if self.paint or self.plate then
+        meta:set_string("description", description)
     end
     return stack
 end
@@ -661,10 +687,12 @@ function car:get_seat_object(index)
 end
 
 function car:on_activate(staticdata)
-    -- Cars from before there were custom plates have no staticdata
+    -- Cars from before there were custom plates have no staticdata, and those from
+    -- before there were colors have no paint in it
     local data = staticdata and staticdata ~= ""
         and core.deserialize(staticdata, true) or {}
     self.plate = data.plate and plate.normalize(data.plate) or nil
+    self.paint = paint.normalize(data.paint)
     self.seats = {} -- seat index -> occupant data
     self.seat_objects = {} -- seat index -> ObjectRef
     self.hit_cooldowns = {} -- ObjectRef -> time in s until it can be hit again
@@ -799,16 +827,49 @@ function car:on_rightclick(clicker)
     end
 end
 
--- Punching an empty car picks it up
-function car:on_punch(puncher)
-    if not puncher or not puncher:is_player() or next(self.seats) or self.removed then
+-- Paints the car if the player holds a dye. Returns whether they do.
+function car:use_dye(player)
+    local stack = player:get_wielded_item()
+    local is_dye, color = paint.get_dye_color(stack:get_name())
+    if not is_dye then
+        return false
+    end
+    self.dye_time = core.get_us_time()
+    local name = player:get_player_name()
+    if not color then
+        core.chat_send_player(name, S("The car cannot be painted in this color."))
         return true
+    end
+    color = paint.normalize(color)
+    if color ~= self.paint then -- do not waste dye on the color it already has
+        self:set_paint(color)
+        if not core.is_creative_enabled(name) then
+            stack:take_item()
+            player:set_wielded_item(stack)
+        end
+    end
+    return true
+end
+
+-- Punching an empty car paints it when holding a dye, otherwise picks it up
+function car:on_punch(puncher)
+    if not puncher or not puncher:is_player() or next(self.seats) or self.removed
+            or self:use_dye(puncher) then
+        return true
+    end
+    if self.dye_time then
+        local now = core.get_us_time()
+        if now - self.dye_time < PAINT_PICKUP_DELAY * 1e6 then
+            self.dye_time = now
+            return true
+        end
     end
     self.removed = true
     local inv = puncher:get_inventory()
     local item = self:get_item()
     if not core.is_creative_enabled(puncher:get_player_name())
-            or not inv:contains_item("main", item, self.plate ~= nil) then
+            or not inv:contains_item("main", item,
+                self.plate ~= nil or self.paint ~= nil) then
         local leftover = inv:add_item("main", item)
         if not leftover:is_empty() then
             core.add_item(self.object:get_pos(), leftover)
@@ -1134,8 +1195,10 @@ core.register_craftitem("d240z:car", {
         local pos = vector.offset(pointed_thing.above, 0, -0.45, 0)
         local object = core.add_entity(pos, "d240z:car")
         if object then
-            local text = itemstack:get_meta():get_string("plate")
-            object:get_luaentity():set_plate(plate.normalize(text))
+            local meta = itemstack:get_meta()
+            local entity = object:get_luaentity()
+            entity:set_plate(plate.normalize(meta:get_string("plate")))
+            entity:set_paint(paint.normalize(meta:get_string("paint")))
             local name = is_player and placer:get_player_name() or ""
             if is_player then
                 object:set_yaw(placer:get_look_horizontal())
