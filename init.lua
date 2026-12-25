@@ -89,6 +89,7 @@ local ENGINE_SOUND_REFRESH = 10
 local ENGINE_GAIN = 0.25
 local ENGINE_GAIN_COASTING = 0.14
 local SCREECH_GAIN = 0.3
+local HORN_GAIN = 0.3
 local HEAR_DISTANCE = 48
 
 -- Players are scaled down while seated, otherwise they stick out of the roof.
@@ -109,6 +110,7 @@ local DRIVER = 1
 local GAUGES_POS = vector.new(0, 6.99, 0.9) -- in 1/10 nodes
 local GAUGES_INTERVAL = 0.1 -- s, between updates of the needles
 local GAUGES_GLOW = 8 -- while the engine is on
+local LIGHTS_GLOW = 14
 local KMH_PER_SPEED = 3.6 -- a node is a meter
 local MAX_SHOWN_KMH = 80
 local MAX_SHOWN_RPM = 4000
@@ -165,6 +167,8 @@ end
 --   interpolate it between the positions it is given with move_to.
 -- d240z:seat is what players are attached to, see below.
 -- d240z:gauges is the speedometer and rev counter, only seen by those in the car.
+-- d240z:lights is the lit brake and reverse lights, which cover the unlit ones of
+--   the body. They are separate because glow applies to a whole object.
 local car = {
     initial_properties = {
         is_visible = false,
@@ -275,6 +279,19 @@ core.register_entity("d240z:gauges", {
         visual = "mesh",
         mesh = "d240z_gauges.glb",
         textures = {"d240z_gauges.png", "d240z_gauges_gear.png^[sheet:5x1:0,0"},
+        physical = false,
+        pointable = false,
+        static_save = false,
+    },
+})
+
+core.register_entity("d240z:lights", {
+    initial_properties = {
+        visual = "mesh",
+        mesh = "d240z_lights.glb",
+        textures = {"blank.png", "blank.png"}, -- brake, reverse
+        glow = LIGHTS_GLOW,
+        shaded = false,
         physical = false,
         pointable = false,
         static_save = false,
@@ -496,6 +513,19 @@ function car:update_engine(dtime, controls, speed)
     return controls
 end
 
+-- forward: forward speed
+local function is_braking(controls, forward)
+    return controls.jump
+        or controls.up and forward < -0.5
+        or controls.down and forward > 0.5
+        or false
+end
+
+-- forward: forward speed
+function car:is_reversing(forward)
+    return self.engine_on and not self.drift_time and forward < -0.5
+end
+
 -- Plays the engine at the speed and throttle the car is driven with
 function car:update_engine_sound(dtime, controls)
     if not self.engine_on then
@@ -506,8 +536,7 @@ function car:update_engine_sound(dtime, controls)
     local speed = math.hypot(velocity.x, velocity.z)
     local forward = vector.dot(velocity, core.yaw_to_dir(self.object:get_yaw()))
     local throttle = controls.up ~= controls.down and not controls.jump
-    local braking = controls.jump
-        or controls.up and forward < -0.5 or controls.down and forward > 0.5
+    local braking = is_braking(controls, forward)
     if braking then
         throttle = false
     end
@@ -610,6 +639,28 @@ function car:set_screech(enabled)
             gain = SCREECH_GAIN,
             pitch = 0.94 + math.random() * 0.12,
             fade = SCREECH_GAIN / 0.15,
+            loop = true,
+            max_hear_distance = HEAR_DISTANCE,
+        })
+    end
+end
+
+-- Turns the horn on or off
+function car:set_horn(enabled)
+    if enabled == (self.horn ~= nil) then
+        return
+    end
+    if not enabled then
+        core.sound_fade(self.horn, HORN_GAIN / 0.06, 0)
+        self.horn = nil
+        return
+    end
+    local object = self:get_body()
+    if object then
+        self.horn = core.sound_play("d240z_horn", {
+            object = object,
+            gain = HORN_GAIN,
+            fade = HORN_GAIN / 0.03,
             loop = true,
             max_hear_distance = HEAR_DISTANCE,
         })
@@ -780,7 +831,7 @@ function car:update_gauges(dtime)
     local gear = 0
     if self.engine_on then
         local forward = vector.dot(velocity, core.yaw_to_dir(self.object:get_yaw()))
-        gear = not self.drift_time and forward < -0.5 and 1 or self.gear + 1
+        gear = self:is_reversing(forward) and 1 or self.gear + 1
     end
     if gear ~= self.shown_gear then
         self.shown_gear = gear
@@ -791,6 +842,41 @@ function car:update_gauges(dtime)
             },
             glow = gear > 0 and GAUGES_GLOW or 0,
         })
+    end
+end
+
+function car:remove_lights()
+    if self.lights then
+        self.lights:remove()
+        self.lights = nil
+    end
+end
+
+-- Turns the brake and reverse lights on or off
+function car:set_lights(brake, reverse)
+    -- The body can have been replaced
+    if self.lights and (not self.body or self.lights:get_attach() ~= self.body) then
+        self:remove_lights()
+    end
+    if not self.lights then
+        local body_object = (brake or reverse) and self:get_body()
+        local object = body_object
+            and core.add_entity(self.object:get_pos(), "d240z:lights")
+        if not object then
+            return
+        end
+        object:set_attach(body_object, "", vector.zero(), vector.zero())
+        self.lights = object
+        self.shown_brake = false
+        self.shown_reverse = false
+    end
+    if brake ~= self.shown_brake or reverse ~= self.shown_reverse then
+        self.shown_brake = brake
+        self.shown_reverse = reverse
+        self.lights:set_properties({textures = {
+            brake and "d240z_light_brake.png" or "blank.png",
+            reverse and "d240z_light_reverse.png" or "blank.png",
+        }})
     end
 end
 
@@ -889,7 +975,8 @@ function car:enter(player)
         meta:set_int("d240z:help_shown", 1)
         core.chat_send_player(name, index == DRIVER
             and S("Forward/back: drive, left/right: steer, aux1 (E): engine on/off, "
-                .. "jump: handbrake (drifts while steering), sneak: get out")
+                .. "jump: handbrake (drifts while steering), left click: horn, "
+                .. "sneak: get out")
             or S("You are the passenger. Sneak: get out"))
     end
 end
@@ -1016,8 +1103,10 @@ function car:on_deactivate()
     end
     self:set_smoke(false)
     self:set_screech(false)
+    self:set_horn(false)
     self:stop_engine_sound(0.6)
     self:remove_gauges()
+    self:remove_lights()
     if self.body then
         self.body:remove()
     end
@@ -1228,8 +1317,10 @@ function car:on_step(dtime, moveresult)
     self:hit_objects(dtime)
     self:set_smoke(sliding)
     self:set_screech(sliding)
+    self:set_horn(controls.dig == true)
     self:update_engine_sound(dtime, controls)
     self:update_body(speed, path_rate)
+    self:set_lights(is_braking(controls, speed), self:is_reversing(speed))
     self:update_gauges(dtime)
 end
 

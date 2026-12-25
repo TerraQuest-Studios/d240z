@@ -15,6 +15,11 @@ Mod made for fun with open source model found by Lemente (probably? - many years
 
 The dashboard shows the speed in nodes/h, the engine speed and the gear.
 
+## Horn and lights
+
+Hold left click while driving to sound the horn. The brake and reverse lights
+work on their own, also with the handbrake.
+
 ## Paint
 
 Punch the empty car with a dye to paint it.
