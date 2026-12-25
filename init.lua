@@ -104,6 +104,19 @@ local SEATS = {
 }
 local DRIVER = 1
 
+-- The gauges on the dashboard, in the middle where the steering wheel does not
+-- hide them
+local GAUGES_POS = vector.new(0, 6.99, 0.9) -- in 1/10 nodes
+local GAUGES_INTERVAL = 0.1 -- s, between updates of the needles
+local GAUGES_GLOW = 8 -- while the engine is on
+local KMH_PER_SPEED = 3.6 -- a node is a meter
+local MAX_SHOWN_KMH = 80
+local MAX_SHOWN_RPM = 4000
+local NEEDLE_ANGLE = math.rad(120) -- from the top to either end of the scale
+-- Largest part of the scale a needle moves per update. Clients turn it the short
+-- way round, which has to be the way along the scale.
+local NEEDLE_MAX_STEP = 0.35
+
 -- Where the license plate is on the car, in nodes. It faces backwards.
 local PLATE_POS = vector.new(0, 0.585, -1.8)
 -- Half the size of the area to click on, which is a bit larger than the plate
@@ -151,6 +164,7 @@ end
 -- d240z:body is the visible model. It is not physical, so clients smoothly
 --   interpolate it between the positions it is given with move_to.
 -- d240z:seat is what players are attached to, see below.
+-- d240z:gauges is the speedometer and rev counter, only seen by those in the car.
 local car = {
     initial_properties = {
         is_visible = false,
@@ -255,6 +269,17 @@ function seat:on_detach_child(child)
 end
 
 core.register_entity("d240z:seat", seat)
+
+core.register_entity("d240z:gauges", {
+    initial_properties = {
+        visual = "mesh",
+        mesh = "d240z_gauges.glb",
+        textures = {"d240z_gauges.png", "d240z_gauges_gear.png^[sheet:5x1:0,0"},
+        physical = false,
+        pointable = false,
+        static_save = false,
+    },
+})
 
 -- The body is not saved with the map, so it is created when needed
 function car:get_body()
@@ -670,6 +695,105 @@ function car:update_body(speed, turn_rate)
     end
 end
 
+function car:remove_gauges()
+    if self.gauges then
+        self.gauges:remove()
+        self.gauges = nil
+    end
+end
+
+function car:get_gauges()
+    local body_object = self:get_body()
+    local object = self.gauges
+    if object and body_object and object:get_attach() == body_object then
+        return object
+    end
+    self:remove_gauges()
+    object = body_object and core.add_entity(self.object:get_pos(), "d240z:gauges")
+    if object then
+        object:set_attach(body_object, "", GAUGES_POS, vector.zero())
+        self.gauges = object
+        self.gauges_time = GAUGES_INTERVAL -- update them right away
+        self.gauges_observers = nil
+        self.shown_gear = 0
+        self.shown_needles = {}
+    end
+    return object
+end
+
+-- Turns a needle towards a value, given as a part of the scale
+function car:show_needle(bone, value)
+    value = math.max(0, math.min(1, value))
+    local shown = self.shown_needles[bone]
+    if shown then
+        value = approach(shown, value, NEEDLE_MAX_STEP)
+        -- Leave out changes that are too small to see, except for the last one to 0
+        if value == shown or (math.abs(value - shown) < 0.004 and value ~= 0) then
+            return
+        end
+    end
+    self.shown_needles[bone] = value
+    self.gauges:set_bone_override(bone, {rotation = {
+        vec = vector.new(0, 0, NEEDLE_ANGLE * (1 - 2 * value)),
+        interpolation = shown and GAUGES_INTERVAL or 0,
+    }})
+end
+
+-- Shows speed, engine speed and gear to those in the car
+function car:update_gauges(dtime)
+    if not next(self.seats) then
+        self:remove_gauges()
+        return
+    end
+    local object = self:get_gauges()
+    if not object then
+        return
+    end
+
+    local observers = {}
+    local names = {}
+    for index in ipairs(SEATS) do
+        local occupant = self.seats[index]
+        if occupant then
+            observers[occupant.name] = true
+            names[#names + 1] = occupant.name
+        end
+    end
+    names = table.concat(names, " ")
+    if names ~= self.gauges_observers then
+        self.gauges_observers = names
+        object:set_observers(observers)
+    end
+
+    self.gauges_time = self.gauges_time + dtime
+    if self.gauges_time < GAUGES_INTERVAL then
+        return
+    end
+    self.gauges_time = 0
+
+    local velocity = self.object:get_velocity()
+    self:show_needle("needle_speed",
+        math.hypot(velocity.x, velocity.z) * KMH_PER_SPEED / MAX_SHOWN_KMH)
+    self:show_needle("needle_rpm", self.engine_on and self.rpm / MAX_SHOWN_RPM or 0)
+
+    -- Cells of the texture: engine off, reverse, first to third gear
+    local gear = 0
+    if self.engine_on then
+        local forward = vector.dot(velocity, core.yaw_to_dir(self.object:get_yaw()))
+        gear = not self.drift_time and forward < -0.5 and 1 or self.gear + 1
+    end
+    if gear ~= self.shown_gear then
+        self.shown_gear = gear
+        object:set_properties({
+            textures = {
+                "d240z_gauges.png",
+                ("d240z_gauges_gear.png^[sheet:5x1:%d,0"):format(gear),
+            },
+            glow = gear > 0 and GAUGES_GLOW or 0,
+        })
+    end
+end
+
 function car:get_seat_object(index)
     local object = self.seat_objects[index]
     if not object or not object:get_pos() then
@@ -893,6 +1017,7 @@ function car:on_deactivate()
     self:set_smoke(false)
     self:set_screech(false)
     self:stop_engine_sound(0.6)
+    self:remove_gauges()
     if self.body then
         self.body:remove()
     end
@@ -1105,6 +1230,7 @@ function car:on_step(dtime, moveresult)
     self:set_screech(sliding)
     self:update_engine_sound(dtime, controls)
     self:update_body(speed, path_rate)
+    self:update_gauges(dtime)
 end
 
 core.register_entity("d240z:car", car)

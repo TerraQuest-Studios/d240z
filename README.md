@@ -11,6 +11,10 @@ adds a drivable d240z
 
 Mod made for fun with open source model found by Lemente (probably? - many years ago).
 
+## Gauges
+
+The dashboard shows the speed in nodes/h, the engine speed and the gear.
+
 ## Paint
 
 Punch the empty car with a dye to paint it.
