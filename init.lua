@@ -1,4 +1,5 @@
 local S = core.get_translator("d240z")
+local plate = dofile(core.get_modpath("d240z") .. "/plate.lua")
 
 -- Handling. Speeds are in nodes/s, accelerations in nodes/s^2.
 local MAX_SPEED = 20
@@ -102,6 +103,12 @@ local SEATS = {
 }
 local DRIVER = 1
 
+-- Where the license plate is on the car, in nodes. It faces backwards.
+local PLATE_POS = vector.new(0, 0.585, -1.8)
+-- Half the size of the area to click on, which is a bit larger than the plate
+local PLATE_HALF_WIDTH = 0.29
+local PLATE_HALF_HEIGHT = 0.1
+
 local has_player_api = core.get_modpath("player_api") ~= nil
 
 -- Moves value towards target by at most step
@@ -153,6 +160,11 @@ local car = {
     },
 }
 
+local PLATE_TEXTURE = 4 -- index in the textures of the body
+local PLATE_FORM = "d240z:plate"
+local PLATE_FORM_DISTANCE = 10 -- how far from the car its plate can be changed
+local plate_forms = {} -- player name -> the car whose plate they are changing
+
 local body = {
     initial_properties = {
         visual = "mesh",
@@ -173,8 +185,34 @@ function body:on_activate()
     self.object:set_armor_groups({immortal = 1})
 end
 
+-- Whether the player is looking at the plate, from behind the car
+function body:is_plate_pointed(player)
+    local eye = player:get_pos()
+    eye.y = eye.y + player:get_properties().eye_height + player:get_eye_offset().y / 10
+    local offset = vector.subtract(eye, self.object:get_pos())
+    local look_dir = player:get_look_dir()
+
+    -- Follow the line of sight to the plane the plate is in
+    local yaw = self.object:get_yaw()
+    local forward = core.yaw_to_dir(yaw)
+    local right = vector.new(math.cos(yaw), 0, math.sin(yaw))
+    local distance = PLATE_POS.z - vector.dot(offset, forward)
+    local approach_rate = vector.dot(look_dir, forward)
+    if distance <= 0 or approach_rate <= 0 then
+        return false
+    end
+    local hit = vector.add(offset, vector.multiply(look_dir, distance / approach_rate))
+    return math.abs(vector.dot(hit, right) - PLATE_POS.x) <= PLATE_HALF_WIDTH
+        and math.abs(hit.y - PLATE_POS.y) <= PLATE_HALF_HEIGHT
+end
+
 function body:on_rightclick(clicker)
-    if self.car then
+    if not self.car or not clicker or not clicker:is_player() then
+        return
+    end
+    if self.car:can_edit_plate(clicker) and self:is_plate_pointed(clicker) then
+        self.car:show_plate_form(clicker:get_player_name())
+    else
         self.car:on_rightclick(clicker)
     end
 end
@@ -224,8 +262,72 @@ function car:get_body()
         self.body = object
         self.shown_roll = 0
         self.shown_steer = 0
+        self:show_plate()
     end
     return object
+end
+
+function car:show_plate()
+    if self.body and self.body:get_pos() then
+        local textures = table.copy(body.initial_properties.textures)
+        textures[PLATE_TEXTURE] = plate.get_texture(self.plate)
+        self.body:set_properties({textures = textures})
+    end
+end
+
+-- text: a result of plate.normalize, or nil for the original plate
+function car:set_plate(text)
+    self.plate = text
+    self:show_plate()
+end
+
+-- Like picking up the car, this is only possible while nobody is in it
+function car:can_edit_plate(player)
+    return self.object:is_valid() and not next(self.seats) and not player:get_attach()
+        and vector.distance(player:get_pos(), self.object:get_pos()) <= PLATE_FORM_DISTANCE
+end
+
+-- text: what to put into the text field, by default the current plate
+-- problem: what is wrong with that text, if anything
+function car:show_plate_form(name, text, problem)
+    local hint = S("Up to @1 letters, digits, spaces and dashes. "
+        .. "Leave it empty for the original plate.", plate.MAX_LENGTH)
+    if problem == "characters" then
+        hint = S("A plate can only have the letters A-Z, digits, spaces and dashes.")
+    elseif problem then
+        hint = S("That does not fit on the plate, which has room for "
+            .. "@1 characters (fewer if many are M or W).", plate.MAX_LENGTH)
+    end
+    if problem then
+        hint = core.colorize("#ff8080", hint)
+    end
+    plate_forms[name] = self
+    core.show_formspec(name, PLATE_FORM, table.concat({
+        "formspec_version[9]",
+        "size[8,4.1]",
+        "set_focus[plate;true]",
+        "field_close_on_enter[plate;false]",
+        "field[0.5,0.8;7,0.8;plate;", core.formspec_escape(S("License plate")), ";",
+        core.formspec_escape(text or self.plate or ""), "]",
+        "label[0.5,1.75;7,1;", core.formspec_escape(hint), "]",
+        "button_exit[0.5,2.9;3.4,0.8;cancel;", core.formspec_escape(S("Cancel")), "]",
+        "button[4.1,2.9;3.4,0.8;save;", core.formspec_escape(S("Save")), "]",
+    }))
+end
+
+function car:get_staticdata()
+    return core.serialize({plate = self.plate})
+end
+
+-- The car as an item, which keeps the plate
+function car:get_item()
+    local stack = ItemStack("d240z:car")
+    if self.plate then
+        local meta = stack:get_meta()
+        meta:set_string("plate", self.plate)
+        meta:set_string("description", S("240Z") .. "\n" .. S("Plate: @1", self.plate))
+    end
+    return stack
 end
 
 function car:stop_engine_sound(fade_time)
@@ -558,7 +660,11 @@ function car:get_seat_object(index)
     return object
 end
 
-function car:on_activate()
+function car:on_activate(staticdata)
+    -- Cars from before there were custom plates have no staticdata
+    local data = staticdata and staticdata ~= ""
+        and core.deserialize(staticdata, true) or {}
+    self.plate = data.plate and plate.normalize(data.plate) or nil
     self.seats = {} -- seat index -> occupant data
     self.seat_objects = {} -- seat index -> ObjectRef
     self.hit_cooldowns = {} -- ObjectRef -> time in s until it can be hit again
@@ -700,9 +806,10 @@ function car:on_punch(puncher)
     end
     self.removed = true
     local inv = puncher:get_inventory()
+    local item = self:get_item()
     if not core.is_creative_enabled(puncher:get_player_name())
-            or not inv:contains_item("main", "d240z:car") then
-        local leftover = inv:add_item("main", "d240z:car")
+            or not inv:contains_item("main", item, self.plate ~= nil) then
+        local leftover = inv:add_item("main", item)
         if not leftover:is_empty() then
             core.add_item(self.object:get_pos(), leftover)
         end
@@ -941,14 +1048,61 @@ end
 
 core.register_entity("d240z:car", car)
 
--- Getting out leaves the engine on, but not leaving the server
-core.register_on_leaveplayer(function(player)
+-- Returns the car the player is driving, if any
+local function get_driven_car(player)
     local parent = player:get_attach()
     local entity = parent and parent:get_luaentity()
     if entity and entity.name == "d240z:seat" and entity.car
             and entity.car:find_seat(player:get_player_name()) == DRIVER then
-        entity.car:set_engine(false)
+        return entity.car
     end
+end
+
+-- Getting out leaves the engine on, but not leaving the server
+core.register_on_leaveplayer(function(player)
+    plate_forms[player:get_player_name()] = nil
+    local driven = get_driven_car(player)
+    if driven then
+        driven:set_engine(false)
+    end
+end)
+
+core.register_on_player_receive_fields(function(player, formname, fields)
+    if formname ~= PLATE_FORM then
+        return false
+    end
+    local name = player:get_player_name()
+    local edited = plate_forms[name]
+    if not edited then
+        return true
+    end
+    if fields.quit or fields.cancel then
+        plate_forms[name] = nil
+        return true
+    end
+    if not fields.plate or not (fields.save or fields.key_enter_field == "plate") then
+        return true
+    end
+
+    -- Someone may have got in or picked up the car in the meantime
+    if not edited:can_edit_plate(player) then
+        plate_forms[name] = nil
+        core.close_formspec(name, PLATE_FORM)
+        core.chat_send_player(name, S("The license plate cannot be changed right now."))
+        return true
+    end
+    local text, problem
+    if fields.plate:trim() ~= "" then
+        text, problem = plate.normalize(fields.plate)
+    end
+    if problem then
+        edited:show_plate_form(name, fields.plate, problem)
+        return true
+    end
+    edited:set_plate(text)
+    plate_forms[name] = nil
+    core.close_formspec(name, PLATE_FORM)
+    return true
 end)
 
 core.register_on_dieplayer(function(player)
@@ -980,6 +1134,8 @@ core.register_craftitem("d240z:car", {
         local pos = vector.offset(pointed_thing.above, 0, -0.45, 0)
         local object = core.add_entity(pos, "d240z:car")
         if object then
+            local text = itemstack:get_meta():get_string("plate")
+            object:get_luaentity():set_plate(plate.normalize(text))
             local name = is_player and placer:get_player_name() or ""
             if is_player then
                 object:set_yaw(placer:get_look_horizontal())
